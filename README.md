@@ -16,9 +16,9 @@ What it does:
 
 ## Install
 
-Download ai-code-buddy-1.3.1.vsix from the Releases page and install it:
+Download ai-code-buddy-1.4.0.vsix from the Releases page and install it:
 
-    codium --install-extension ai-code-buddy-1.3.1.vsix   # or: code --install-extension ...
+    codium --install-extension ai-code-buddy-1.4.0.vsix   # or: code --install-extension ...
 
 Then reload every open window with Developer: Reload Window.
 
@@ -211,6 +211,8 @@ Settings a cloned repository could misuse, such as auto-approve, the command she
 | run_command | Run a shell command (on Windows: PowerShell 7, then Windows PowerShell, then cmd) | Asks |
 | start_process, read_process, stop_process | Start a program that keeps running, such as a dev server, follow its output, and stop it | Starting asks like a command; the others don't ask |
 | fetch_url | Download a web page as text, or another text file, up to 5 MB | Asks, except pages of programs the agent started |
+| check_page | Open a web page in a hidden browser, click and type in it, and report its text, controls, errors and failed requests | Like fetch_url; an HTML file in the workspace like reading a file |
+| inspect_app | List the texts and controls of an Android app (through adb) or a Windows window; on Android, tap and type first | Like a command; a screenshot asks every time |
 
 Rejecting an action stops the agent. If you add feedback when you reject, the model gets it and carries on. Tool calls that a model writes out as plain text instead of a proper tool call are picked up as well.
 
@@ -235,6 +237,18 @@ The agent can open the pages of a program it started with fetch_url without aski
 
 While programs run, a bar above the input box lists them with their addresses. Output opens what a program printed in an editor tab, and Stop stops it. The agent is told with its next step when you stop a program or when one crashes. Programs keep running when you start a new task, and the agent is told about them then. They stop when VS Code closes.
 
+### Checking that a UI works
+
+check_page opens a page in a hidden Microsoft Edge or Google Chrome, with a fresh profile in a temporary folder, never your own. Unlike fetch_url, the page's JavaScript runs. The agent gets the page's errors and console messages, requests that failed (with their HTTP status), the visible text, and the buttons, links and fields on the page with a way to find each again. It can click, fill in fields, pick from dropdowns, press keys, wait for a text and go to other pages of the same site first, and the report says how each step went. It can also open an HTML file from the workspace, use a phone-sized window, and take a screenshot. A public page can't reach your computer or local network from that browser; the pages of your own servers can, since their APIs often run there.
+
+inspect_app looks at a running app. On Android it uses adb, found in ANDROID_HOME, the default Android SDK folder or PATH, or set with aiCodeBuddy.adbPath. It lists what is on the screen with its position and id, and can tap by text, id or position, type, press keys such as Back, swipe, wait and start an app first. On Windows it lists a window's controls through UI Automation, found by part of its title or by its program name, or lists the open windows. Some programs, for example many Java and game windows, don't describe their controls; a screenshot helps there.
+
+Screenshots from check_page and inspect_app go to the model only if it accepts images. With the aiCodeBuddy.screenshots setting on auto (the default), that means LM Studio says the model does; always sends them to any model, and never turns them off. A screenshot shows only the page, the Android screen or that one window, never the rest of your desktop. A screenshot of an Android screen or a Windows window asks every time, and so does any screenshot that would go to a provider outside your computer and network. The tool card shows the screenshot that was sent.
+
+For lasting checks, the agent is told to write real UI tests (Playwright, Compose UI tests, Espresso) and run them. After a command that runs tests, such as gradlew test, mvn verify, npm test or pytest, the JUnit XML reports it wrote are read: the agent gets how many tests ran and failed, and for each failed test its message and the lines of the project's code in the stack trace. Gradle and Maven otherwise only say that tests failed and where the report is.
+
+check_page and inspect_app aren't offered when the context window is 16K tokens or less, since their descriptions and reports take a lot of room.
+
 ### Auto-approve
 
 The Auto-approve bar above the input box shows what runs without asking. Click it to change the settings:
@@ -258,7 +272,7 @@ The Git push / GitHub setting covers git push and GitHub CLI commands that chang
 
 Auto-approve only applies to a plain git push or gh command with nothing else on the line: no other commands, no VAR= prefix or wrapper, no git options that run other programs, and no $(...) or similar substitutions. Anything else falls back to the Execute commands setting. When cmd.exe is the command shell, pushes are never auto-approved, because cmd would run a git.bat from the current folder instead of git. A push inside a script the agent runs, such as ./deploy.sh, can't be detected.
 
-Some things always ask, regardless of these settings: files outside the workspace, commands that change the Windows PATH, web addresses on your computer or local network (except the pages of programs the agent started), and anything in an untrusted folder. For web addresses, the name is checked before you're asked, and what it resolves to is only looked up after you approve, since a lookup already sends the name out. If a page redirects into your network, you're asked again.
+Some things always ask, regardless of these settings: files outside the workspace, commands that change the Windows PATH, web addresses on your computer or local network (except the pages of programs the agent started), screenshots of Android screens and Windows windows, screenshots that would go to a provider outside your computer and network, and anything in an untrusted folder. For web addresses, the name is checked before you're asked, and what it resolves to is only looked up after you approve, since a lookup already sends the name out. If a page redirects into your network, you're asked again.
 
 ## Chat history
 
@@ -394,7 +408,7 @@ A path can be relative to the workspace folder or absolute, and needs no quotes 
 
 ## Settings
 
-All settings are under aiCodeBuddy.\* (Settings > Extensions > AI Code Buddy). They cover the mode, compaction, the default context window, output tokens, temperature, auto-approve, the diff preview, error checks after edits, the Windows PATH guard, tool step and command limits, the command shell, saving chats, the history size, the system prompt, the times in the chat and the icon. The models for Plan, Act and the fallback are stored with your connection profiles and are changed in the setup wizard.
+All settings are under aiCodeBuddy.\* (Settings > Extensions > AI Code Buddy). They cover the mode, compaction, the default context window, output tokens, temperature, auto-approve, the diff preview, error checks after edits, the Windows PATH guard, tool step and command limits, the command shell, screenshots, the browser for check_page and adb for inspect_app, saving chats, the history size, the system prompt, the times in the chat and the icon. The models for Plan, Act and the fallback are stored with your connection profiles and are changed in the setup wizard.
 
 ## Limitations
 

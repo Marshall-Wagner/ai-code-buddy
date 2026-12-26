@@ -11,7 +11,7 @@
     "url": "https://github.com/Marshall-Wagner/ai-code-buddy/issues"
   },
   "homepage": "https://github.com/Marshall-Wagner/ai-code-buddy#readme",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "publisher": "marshall-wagner",
   "private": true,
   "engines": {
@@ -353,6 +353,30 @@
           "default": 120,
           "minimum": 5,
           "description": "Shell commands run by the agent are stopped after this many seconds."
+        },
+        "aiCodeBuddy.screenshots": {
+          "type": "string",
+          "enum": ["auto", "always", "never"],
+          "enumDescriptions": [
+            "Only to a model known to accept images (LM Studio reports this).",
+            "To any model. Use it when your model accepts images but the server doesn't say so.",
+            "Never: check_page and inspect_app describe pages and apps as text only."
+          ],
+          "default": "auto",
+          "markdownDescription": "When check_page and inspect_app may send screenshots to the model. A screenshot of an Android screen or a Windows window always asks first, and so does any screenshot that would go to a provider outside your computer and network.",
+          "scope": "application"
+        },
+        "aiCodeBuddy.browserPath": {
+          "type": "string",
+          "default": "",
+          "description": "The browser check_page uses (Microsoft Edge, Google Chrome or Chromium). Leave empty to find one automatically.",
+          "scope": "application"
+        },
+        "aiCodeBuddy.adbPath": {
+          "type": "string",
+          "default": "",
+          "description": "adb, for inspect_app on Android. Leave empty to look in ANDROID_HOME, the default Android SDK folder and PATH.",
+          "scope": "application"
         },
         "aiCodeBuddy.commandShell": {
           "type": "string",

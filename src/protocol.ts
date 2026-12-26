@@ -6,7 +6,8 @@ import { ModelPrice, PriceSource } from './pricing';
 import { AgentMode, ContextSource, ModelInfo, ModelSetup, ProviderKind, ProviderProfile } from './types';
 
 export type ToolStatus = 'running' | 'approval' | 'done' | 'error' | 'rejected';
-export type ApprovalKind = 'read' | 'write' | 'command' | 'web';
+/** 'app': looking at (and on Android, using) a running app with inspect_app; follows the commands setting. */
+export type ApprovalKind = 'read' | 'write' | 'command' | 'web' | 'app';
 export type GitPushPolicy = 'ask' | 'auto' | 'block';
 
 /** The robot icon: presets (with their SVG) and the current choice. */
@@ -87,6 +88,8 @@ export interface UiTool {
   ended?: number;
   /** When the user approved it (ms since 1970). */
   started?: number;
+  /** Screenshots the tool sent to the model, as small pictures for the chat. */
+  images?: Array<{ name: string; thumb: string }>;
 }
 export interface UiNotice {
   id: string;

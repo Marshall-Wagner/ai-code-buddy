@@ -8,6 +8,11 @@ import { OUTLINE_MARK } from '../context/pruner';
 import { ToolDefinition } from '../types';
 import { COMMAND_ENV, resolveShell } from './shell';
 import { ProcessManager, processName, waitPattern } from './backgroundProcesses';
+import { looksLikeTestCommand, testReportNote } from './testReports';
+import { checkPage, findBrowser, PageAction, parseAction } from './browserCheck';
+import { AndroidAction, findAdb, inspectAndroid, inspectWindow, parseAndroidAction } from './appInspect';
+import { screenshotImages } from './png';
+import { pathToFileURL } from 'url';
 import { describePrograms, descendantsOf, isRunning, keepInBackground, killLeftovers, killTree, listProcesses, stopHint } from './processes';
 import { checkWebUrl, fetchWebPage, isPrivateHost, isPrivateTarget, WebPage } from './webFetch';
 
@@ -50,6 +55,11 @@ export interface ToolContext {
   exitGraceMs?: number;
   /** The programs started with start_process (this window's). */
   processes?: ProcessManager;
+  /** Settings: the browser for check_page and adb for inspect_app (empty: found automatically). */
+  browserPath?: string;
+  adbPath?: string;
+  /** Whether screenshots can go to the model in use, why not, and the provider's name when it is not on this computer or network. */
+  screenshots?: { allowed: boolean; why: string; cloud?: string };
 }
 
 export interface ToolOutcome {
@@ -60,6 +70,8 @@ export interface ToolOutcome {
   fullOutput?: string;
   /** Said after the output, also when the output is shortened (e.g. programs a command left running). */
   note?: string;
+  /** Screenshots for the model (sent with the next request) and small versions for the chat. */
+  images?: Array<{ name: string; dataUrl: string; thumb: string }>;
 }
 
 function tool(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolDefinition {
@@ -162,6 +174,38 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     ['name'],
   ),
   tool(
+    'check_page',
+    'Open a web page in a hidden browser, optionally click and type, and report its text, controls, console errors and failed requests. Unlike fetch_url, its JavaScript runs.',
+    {
+      url: { type: 'string', description: 'http(s) address, or an HTML file in the workspace.' },
+      actions: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Steps in order. Examples: "click text=Add", "fill #name | Bob", "select #size | L", "press Enter", "wait_for Saved", "goto /cart".',
+      },
+      wait_for: { type: 'string', description: 'Text to wait for first.' },
+      mobile: { type: 'boolean', description: 'Phone-sized window.' },
+      screenshot: { type: 'boolean', description: 'Attach a screenshot. Only if you can see images.' },
+    },
+    ['url'],
+  ),
+  tool(
+    'inspect_app',
+    'Look at a running app on an Android device (adb) or in a Windows window, listing its texts and controls. On Android it can tap, type and press keys first.',
+    {
+      target: { type: 'string', enum: ['android', 'window'], description: 'android or window.' },
+      window: { type: 'string', description: 'Window title (or part) or program name. Without it, lists the windows.' },
+      device: { type: 'string', description: 'adb serial if several are connected.' },
+      actions: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Android steps in order. Examples: "tap text=Add", "tap 540,1200", "type hi", "key BACK", "swipe 500,1500 500,500", "launch com.example.app".',
+      },
+      screenshot: { type: 'boolean', description: 'Attach a screenshot (the user is asked each time). Only if you can see images.' },
+    },
+    ['target'],
+  ),
+  tool(
     'fetch_url',
     'Fetch a web page or other text resource over http(s) and return it as text (HTML becomes plain text with links). Use it for documentation, issues or references the user points to, and for pages of start_process programs.',
     { url: { type: 'string', description: 'The full address, starting with https:// or http://.' } },
@@ -211,9 +255,14 @@ export function compactToolDefinitions(defs: ToolDefinition[]): ToolDefinition[]
   const firstSentence = (s: string) => (/^[^.]*\./.exec(s)?.[0] ?? s).trim();
   return defs.map((d) => {
     const params = d.function.parameters as { type: string; properties: Record<string, { type: string; description?: string }>; required: string[] };
-    const properties: Record<string, { type: string; description?: string }> = {};
-    for (const [k, v] of Object.entries(params.properties)) {
-      properties[k] = { type: v.type, ...(v.description ? { description: firstSentence(v.description).replace(/\s*\(.*?\)/g, '') } : {}) };
+    const properties: Record<string, { type: string; description?: string; items?: unknown; enum?: unknown }> = {};
+    for (const [k, v] of Object.entries(params.properties) as Array<[string, { type: string; description?: string; items?: unknown; enum?: unknown }]>) {
+      properties[k] = {
+        type: v.type,
+        ...(v.items ? { items: v.items } : {}),
+        ...(v.enum ? { enum: v.enum } : {}),
+        ...(v.description ? { description: firstSentence(v.description).replace(/\s*\(.*?\)/g, '') } : {}),
+      };
     }
     return { type: 'function', function: { name: d.function.name, description: firstSentence(d.function.description), parameters: { ...params, properties } } };
   });
@@ -227,12 +276,16 @@ export const READ_ONLY_TOOLS = new Set([
   'read_process',
 ]);
 
+/** Tools left out for small context windows: their definitions and their reports take a lot of room. */
+export const UI_CHECK_TOOLS = new Set(['check_page', 'inspect_app']);
+
 export function toolsForMode(
   mode: 'plan' | 'act' | 'chat',
-  options: { compact?: boolean; skills?: boolean } = {},
+  options: { compact?: boolean; skills?: boolean; uiChecks?: boolean } = {},
 ): ToolDefinition[] | undefined {
   if (mode === 'chat') return undefined;
-  const base = options.skills ? [...TOOL_DEFINITIONS, LOAD_SKILL_TOOL] : TOOL_DEFINITIONS;
+  const all = options.skills ? [...TOOL_DEFINITIONS, LOAD_SKILL_TOOL] : TOOL_DEFINITIONS;
+  const base = options.uiChecks === false ? all.filter((t) => !UI_CHECK_TOOLS.has(t.function.name)) : all;
   const defs = mode === 'plan' ? base.filter((t) => READ_ONLY_TOOLS.has(t.function.name)) : base;
   return options.compact ? compactToolDefinitions(defs) : defs;
 }
@@ -266,6 +319,10 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return readProcessTool(args, ctx);
     case 'stop_process':
       return stopProcessTool(args, ctx);
+    case 'check_page':
+      return checkPageTool(args, ctx);
+    case 'inspect_app':
+      return inspectAppTool(args, ctx);
     case 'find_symbol':
       return findSymbolTool(args, ctx);
     case 'fetch_url':
@@ -298,6 +355,15 @@ export function summarizeToolArgs(name: string, args: Record<string, unknown>): 
       return `${s(args.name) || '(all)'}${args.wait_for ? ` (wait for "${s(args.wait_for)}")` : ''}${args.tail ? ` (last ${String(args.tail)} lines)` : ''}`;
     case 'stop_process':
       return s(args.name);
+    case 'check_page': {
+      const steps = Array.isArray(args.actions) ? args.actions.length : 0;
+      return `${s(args.url)}${steps ? ` (${steps} step${steps === 1 ? '' : 's'})` : ''}${args.screenshot ? ' + screenshot' : ''}`;
+    }
+    case 'inspect_app': {
+      const steps = Array.isArray(args.actions) ? args.actions.length : 0;
+      const what = s(args.target) === 'window' ? (s(args.window) ? `window "${s(args.window)}"` : 'windows') : `Android${s(args.device) ? ` ${s(args.device)}` : ''}`;
+      return `${what}${steps ? ` (${steps} step${steps === 1 ? '' : 's'})` : ''}${args.screenshot ? ' + screenshot' : ''}`;
+    }
     case 'fetch_url':
       return s(args.url);
     case 'find_symbol':
@@ -393,7 +459,15 @@ async function writeText(abs: string, content: string): Promise<void> {
 
 function rejected(kind: ApprovalKind, a: ApprovalResult): ToolOutcome {
   const what =
-    kind === 'command' ? 'run this command' : kind === 'write' ? 'apply this file change' : kind === 'web' ? 'fetch this web page' : 'allow this read';
+    kind === 'command'
+      ? 'run this command'
+      : kind === 'write'
+        ? 'apply this file change'
+        : kind === 'web'
+          ? 'fetch this web page'
+          : kind === 'app'
+            ? 'let you look at the app'
+            : 'allow this read';
   return {
     rejected: true,
     feedback: a.feedback,
@@ -868,8 +942,16 @@ async function runCommandTool(args: Record<string, unknown>, ctx: ToolContext): 
   }
   const approval = await ctx.requestApproval({ kind: 'command', note: `${command}${cwdNote}` });
   if (!approval.approved) return rejected('command', approval);
+  // Files must be at least this new to count as written by the command (file times can be a little coarse).
+  const startedAt = Date.now() - 1_000;
   const result = await runShell(command, cwd, ctx);
-  return withFeedback({ output: result.output, fullOutput: result.full, note: result.note }, approval);
+  let note = result.note;
+  // A test run: the JUnit reports it wrote say which tests failed and why.
+  if (ctx.root && looksLikeTestCommand(command) && !ctx.signal.aborted) {
+    const reports = await testReportNote(ctx.root, startedAt).catch(() => '');
+    if (reports) note = note ? `${note}\n\n${reports}` : reports;
+  }
+  return withFeedback({ output: result.output, fullOutput: result.full, note }, approval);
 }
 
 function processManager(ctx: ToolContext): ProcessManager {
@@ -938,6 +1020,127 @@ async function stopProcessTool(args: Record<string, unknown>, ctx: ToolContext):
   const name = typeof args.name === 'string' ? args.name.trim() : '';
   if (!name) throw new Error('The "name" argument is required.');
   return { output: await processManager(ctx).stop(name, 'agent', Math.min(4000, ctx.maxOutputChars)) };
+}
+
+/** Steps given as a list (or, by some models, as one text with a step per line). */
+function stepsArg(v: unknown): string[] {
+  const list = Array.isArray(v) ? v : typeof v === 'string' && v.trim() ? v.split(/\r?\n/) : [];
+  return list.filter((x): x is string => typeof x === 'string' && !!x.trim()).slice(0, 30);
+}
+
+/** Why a screenshot is or is not taken, and the approval it needs. */
+function screenshotPlan(want: boolean, ctx: ToolContext): { take: boolean; note?: string; warning?: string } {
+  if (!want) return { take: false };
+  const s = ctx.screenshots;
+  if (!s?.allowed) return { take: false, note: `No screenshot: ${s?.why ?? 'screenshots are not available here'}.` };
+  return { take: true, warning: s.cloud ? `The screenshot is sent to ${s.cloud}, which runs outside your computer and network.` : undefined };
+}
+
+async function checkPageTool(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const raw = typeof args.url === 'string' ? args.url.trim() : '';
+  if (!raw) throw new Error('The "url" argument is required.');
+  const actions: PageAction[] = stepsArg(args.actions).map(parseAction);
+  const browser = findBrowser(ctx.browserPath ?? '');
+  if (!browser) {
+    throw new Error(
+      ctx.browserPath?.trim()
+        ? `The browser set in aiCodeBuddy.browserPath was not found: ${ctx.browserPath}`
+        : 'No Chromium-based browser (Microsoft Edge, Google Chrome or Chromium) was found. Install one, or set aiCodeBuddy.browserPath to its program file.',
+    );
+  }
+  // A file in the workspace, or a web address.
+  let url: string;
+  let file: Target | undefined;
+  if (/^file:/i.test(raw) || !/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    file = resolveTarget(ctx, /^file:/i.test(raw) ? vscode.Uri.parse(raw).fsPath : raw.replace(/[?#].*$/, ''));
+    if (!(await fs.stat(file.abs).catch(() => undefined))?.isFile()) throw new Error(`Not found: ${file.rel}`);
+    url = pathToFileURL(file.abs).href + (raw.match(/[?#].*$/)?.[0] ?? '');
+  } else {
+    url = checkWebUrl(raw);
+  }
+  const shot = screenshotPlan(args.screenshot === true, ctx);
+  const owner = !file && ctx.processes ? await ctx.processes.ownerOfUrl(url) : undefined;
+  const localByName = !file && !owner && isPrivateHost(url);
+  const note = `Open ${file ? file.rel : url} in a hidden browser${owner ? ` (a page of the background process "${owner}")` : ''}${actions.length ? ` and do ${actions.length} step${actions.length === 1 ? '' : 's'}` : ''}${shot.take ? ', with a screenshot' : ''}`;
+  const warnings = [localByName ? 'This address is on your computer or local network.' : '', shot.warning ?? ''].filter(Boolean);
+  const approval = await ctx.requestApproval({
+    kind: file ? 'read' : 'web',
+    note,
+    outsideWorkspace: file ? !file.inside : undefined,
+    // A page of a program the agent started: approved with the program (unless a screenshot leaves the computer).
+    autoApprove: !!owner && !shot.warning,
+    force: localByName || !!shot.warning,
+    warning: warnings.join(' ') || undefined,
+  });
+  if (!approval.approved) return rejected(file ? 'read' : 'web', approval);
+  if (!file && !owner && !localByName && (await isPrivateTarget(url))) {
+    const again = await ctx.requestApproval({ kind: 'web', note: url, force: true, warning: 'This name points to an address on your computer or local network.' });
+    if (!again.approved) return rejected('web', again);
+  }
+  const timeoutMs = 20_000;
+  const result = await checkPage({
+    url,
+    actions,
+    waitFor: typeof args.wait_for === 'string' && args.wait_for.trim() ? args.wait_for.trim() : undefined,
+    mobile: args.mobile === true,
+    screenshot: shot.take,
+    browser,
+    timeoutMs,
+    signal: ctx.signal,
+    maxTextChars: Math.max(1500, Math.min(6000, Math.floor(ctx.maxOutputChars * 0.4))),
+    // A public page may not reach into the user's own network; the user's own pages may (their APIs run there).
+    blockLocalNetwork: !file && !owner && !localByName,
+  });
+  const images = result.screenshot ? [screenshotImages(result.screenshot, `Screenshot of ${file ? file.rel : url}`)] : undefined;
+  const tail = shot.note ? `\n${shot.note}` : images ? '\n[The screenshot is attached.]' : '';
+  const output = `${result.report}${tail}`;
+  const clipped = output.length > ctx.maxOutputChars ? `${output.slice(0, ctx.maxOutputChars)}\n…(shortened)` : output;
+  return withFeedback({ output: clipped, fullOutput: clipped === output ? undefined : output, images }, approval);
+}
+
+async function inspectAppTool(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const target = typeof args.target === 'string' ? args.target.trim().toLowerCase() : '';
+  if (target !== 'android' && target !== 'window') throw new Error('The "target" argument must be "android" or "window".');
+  const shot = screenshotPlan(args.screenshot === true, ctx);
+  let what: string;
+  let android: { adb: string; device?: string; actions: AndroidAction[] } | undefined;
+  const windowMatch = typeof args.window === 'string' && args.window.trim() ? args.window.trim() : undefined;
+  if (target === 'android') {
+    const adb = findAdb(ctx.adbPath ?? '');
+    if (!adb) {
+      throw new Error(
+        ctx.adbPath?.trim()
+          ? `The adb set in aiCodeBuddy.adbPath was not found: ${ctx.adbPath}`
+          : 'adb was not found (looked in ANDROID_HOME, the default Android SDK folder and PATH). Install the Android SDK platform tools, or set aiCodeBuddy.adbPath to adb.',
+      );
+    }
+    const device = typeof args.device === 'string' && args.device.trim() ? args.device.trim() : undefined;
+    android = { adb, device, actions: stepsArg(args.actions).map(parseAndroidAction) };
+    const steps = android.actions.map((a) => a.raw).join('; ');
+    what = `the Android ${device ? `device ${device}` : 'device or emulator'}${steps ? ` (steps: ${steps})` : ''}`;
+  } else {
+    if (process.platform !== 'win32') throw new Error('Windows windows can only be inspected on Windows.');
+    if (stepsArg(args.actions).length) throw new Error('Steps (tap, type, ...) are only available for Android. For a Windows window, inspect_app lists its controls and can take a screenshot.');
+    what = windowMatch ? `the window "${windowMatch}"` : 'the list of open windows';
+  }
+  const takeShot = shot.take && (target === 'android' || !!windowMatch);
+  // A screenshot shows whatever is on that screen or in that window: the user decides each time.
+  const approval = await ctx.requestApproval({
+    kind: 'app',
+    note: takeShot ? `Look at ${what} and send a screenshot of it to the model` : `Look at ${what}`,
+    force: takeShot,
+    warning: takeShot ? shot.warning : undefined,
+  });
+  if (!approval.approved) return rejected('app', approval);
+  const result = android
+    ? await inspectAndroid({ ...android, screenshot: takeShot, signal: ctx.signal })
+    : await inspectWindow({ match: windowMatch, screenshot: takeShot, signal: ctx.signal });
+  const name = android ? 'Screenshot of the Android screen' : `Screenshot of the window "${windowMatch}"`;
+  const images = result.screenshot ? [screenshotImages(result.screenshot, name)] : undefined;
+  const tail = shot.note ? `\n${shot.note}` : images ? '\n[The screenshot is attached.]' : '';
+  const output = `${result.report}${tail}`;
+  const clipped = output.length > ctx.maxOutputChars ? `${output.slice(0, ctx.maxOutputChars)}\n…(shortened)` : output;
+  return withFeedback({ output: clipped, fullOutput: clipped === output ? undefined : output, images }, approval);
 }
 
 async function fetchUrlTool(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {

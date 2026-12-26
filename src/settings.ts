@@ -16,6 +16,11 @@ export interface AgentSettings extends UiSettings {
   showDiffBeforeEdits: boolean;
   /** Chats kept in the history (0 = history off). */
   historyMaxEntries: number;
+  /** Screenshots for the model: only to models known to accept images, to any, or never. */
+  screenshots: 'auto' | 'always' | 'never';
+  /** The browser for check_page and adb for inspect_app (empty: found automatically). */
+  browserPath: string;
+  adbPath: string;
 }
 
 /** Prefix of the extension's settings. */
@@ -87,6 +92,9 @@ export function getSettings(): AgentSettings {
     costCurrency: parseCurrency(c.get<string>('costCurrency')) ?? BASE_CURRENCY,
     exchangeRates: parseRates(c.get<unknown>('exchangeRates')),
     showTimestamps: c.get<boolean>('showTimestamps', true) !== false,
+    screenshots: c.get<string>('screenshots') === 'always' ? 'always' : c.get<string>('screenshots') === 'never' ? 'never' : 'auto',
+    browserPath: (c.get<string>('browserPath', '') ?? '').trim(),
+    adbPath: (c.get<string>('adbPath', '') ?? '').trim(),
   };
 }
 
@@ -139,7 +147,10 @@ export async function rememberChatSaveSettings(folder: string, format: ChatForma
 
 /** Settings VS Code only reads from user settings (scope "application"). */
 function isApplicationSetting(key: string): boolean {
-  return key.startsWith('autoApprove.') || key === 'icon' || key === 'costCurrency' || key === 'exchangeRates' || key === 'showTimestamps';
+  return (
+    key.startsWith('autoApprove.') ||
+    ['icon', 'costCurrency', 'exchangeRates', 'showTimestamps', 'screenshots', 'browserPath', 'adbPath'].includes(key)
+  );
 }
 
 /**

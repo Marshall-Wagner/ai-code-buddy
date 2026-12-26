@@ -741,6 +741,7 @@
       node.innerHTML =
         '<div class="tool-head"><span class="tool-name"></span><span class="tool-summary"></span>' +
         '<button class="link-btn tool-copy" title="Copy the command" hidden>Copy</button><span class="item-time tool-time"></span><span class="badge"></span></div>' +
+        '<div class="tool-images" hidden></div>' +
         '<div class="approval" hidden><div class="approval-note"></div>' +
         '<textarea class="feedback" rows="2" placeholder="Optional feedback for the agent"></textarea>' +
         '<div class="buttons"><button class="approve">Approve</button><button class="secondary reject">Reject</button></div></div>' +
@@ -817,6 +818,20 @@
     output.hidden = !item.output;
     /** @type {HTMLElement} */ (node.querySelector('.out-label')).hidden = !item.output;
     /** @type {HTMLElement} */ (node.querySelector('.tool-full')).hidden = !item.shortened;
+    // Screenshots the tool sent to the model (small versions).
+    const imageBox = /** @type {HTMLElement} */ (node.querySelector('.tool-images'));
+    const images = item.images || [];
+    if (imageBox.childElementCount !== images.length) {
+      imageBox.innerHTML = '';
+      for (const im of images) {
+        const img = document.createElement('img');
+        img.src = im.thumb;
+        img.alt = im.name;
+        img.title = im.name + ' (sent to the model)';
+        imageBox.appendChild(img);
+      }
+    }
+    imageBox.hidden = !images.length;
     showRunButtons(item, node);
     // Show live command output while it runs.
     if (COMMAND_TOOLS.has(item.name) && item.status === 'running' && item.output) {

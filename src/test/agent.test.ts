@@ -385,9 +385,10 @@ test('agent learns the real context limit from an overflow error, compacts and r
 });
 
 /** Waits until a tool card asks for approval and returns its id (undefined if none within ~2 s). */
-async function waitForApproval(posted: any[]): Promise<string | undefined> {
+/** The first approval request among the messages posted from index `from` on (looking at the live list). */
+async function waitForApproval(posted: any[], from = 0): Promise<string | undefined> {
   for (let i = 0; i < 200; i++) {
-    const id = posted.find((m) => m.type === 'item/update' && m.patch.status === 'approval')?.id;
+    const id = posted.slice(from).find((m) => m.type === 'item/update' && m.patch.status === 'approval')?.id;
     if (id) return id;
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -2262,6 +2263,97 @@ test('a reply that breaks off is asked for again: the broken reply goes, a notic
   assert.doesNotMatch(JSON.stringify(chatRequests.at(-1).messages), /Half of an ans/);
   agent.dispose();
 });
+
+test('a test command: the JUnit reports it wrote are summarized under its output', { timeout: 60_000 }, async () => {
+  const { agent } = await makeAgent();
+  const writer = path.join(workdir, 'run-tests.js');
+  fs.writeFileSync(
+    writer,
+    [
+      "const fs = require('fs'); const path = require('path');",
+      "const dir = path.join(__dirname, 'build', 'test-results', 'test'); fs.mkdirSync(dir, { recursive: true });",
+      'fs.writeFileSync(path.join(dir, "TEST-CartTest.xml"), `<testsuite name="CartTest"><testcase classname="com.shop.CartTest" name="total"><failure message="expected 3 but was 4">java.lang.AssertionError: expected 3 but was 4\\n\\tat com.shop.CartTest.total(CartTest.java:9)</failure></testcase><testcase classname="com.shop.CartTest" name="empty"/></testsuite>`);',
+      "console.log('There were failing tests. See the report at: file:///build/reports/tests/test/index.html'); process.exit(1);",
+    ].join('\n'),
+  );
+  script = [{ tools: [{ name: 'run_command', args: { command: `node "${writer}" test` } }] }, { text: 'One test fails.' }];
+  await agent.send('Run the tests');
+  const result = toolResults().at(-1)!;
+  assert.match(result, /There were failing tests/);
+  assert.match(result, /Test reports written by this command \(1 file in build\/test-results\/test\): 2 tests, 1 failed\.\nFailed:\n- CartTest > total: expected 3 but was 4\n {4}at com\.shop\.CartTest\.total\(CartTest\.java:9\)/);
+  agent.dispose();
+});
+
+test('check_page: a local address asks first; a screenshot goes to the model only when allowed, and the card shows it', { timeout: 60_000, skip: !findBrowserForTests() && 'no Edge or Chrome installed' }, async () => {
+  const page = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<!doctype html><title>Hello page</title><h1>Hello from the page</h1><button id="go">Go</button>');
+  });
+  await new Promise<void>((r) => page.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(page.address() as AddressInfo).port}/`;
+  try {
+    mock.settings['aiCodeBuddy.screenshots'] = 'always';
+    const { agent, posted } = await makeAgent();
+    script = [{ tools: [{ name: 'check_page', args: { url, screenshot: true } }] }, { text: 'The page works.' }];
+    const done = agent.send('Check the page');
+    const id = await waitForApproval(posted);
+    assert.ok(id, 'an address on this computer asks first');
+    const card = posted.find((m) => m.type === 'item/update' && m.id === id && m.patch.status === 'approval');
+    assert.match(card.patch.approvalNote, new RegExp(`^Open ${url.replace(/[/.]/g, '\\$&')} in a hidden browser, with a screenshot$`));
+    assert.match(card.patch.approvalWarning, /on your computer or local network/);
+    agent.resolveApproval(id!, true);
+    await done;
+
+    const result = chatRequests.at(-1).messages.filter((m: any) => m.role === 'tool').at(-1).content as string;
+    assert.match(result, /^Opened http:\/\/127\.0\.0\.1:\d+\/ \(HTTP 200\) in a hidden /);
+    assert.match(result, /Title: Hello page/);
+    assert.match(result, /- button "Go" \(#go\)/);
+    assert.match(result, /\[The screenshot is attached\.\]$/);
+    // The screenshot goes with the next request, as an image in a user message.
+    const shotMessage = chatRequests.at(-1).messages.at(-1);
+    assert.equal(shotMessage.role, 'user');
+    assert.match(shotMessage.content[0].text, /^\[Automatic: the screenshot from the last step, not a message from the user\] Screenshot of http/);
+    assert.match(shotMessage.content[1].image_url.url, /^data:image\/png;base64,/);
+    assert.ok(posted.some((m) => m.type === 'item/update' && m.id === id && m.patch.images?.[0]?.thumb?.startsWith('data:image/png;base64,')), 'the card shows it');
+
+    // "auto": the test model's server does not say it accepts images, so no screenshot (and no extra question).
+    mock.settings['aiCodeBuddy.screenshots'] = 'auto';
+    script = [{ tools: [{ name: 'check_page', args: { url, screenshot: true } }] }, { text: 'ok' }];
+    const from = posted.length;
+    const again = agent.send('Again');
+    const id2 = await waitForApproval(posted, from);
+    assert.ok(id2 && id2 !== id, 'the local address asks again');
+    agent.resolveApproval(id2!, true);
+    await again;
+    const second = chatRequests.at(-1).messages.filter((m: any) => m.role === 'tool').at(-1).content as string;
+    assert.match(second, /No screenshot: it is not known whether test-model accepts images \(if it does, the user can set aiCodeBuddy\.screenshots to "always"\)\.$/);
+    agent.dispose();
+  } finally {
+    page.close();
+  }
+});
+
+test('inspect_app: Windows windows are looked up (steps are for Android only); screenshots can be turned off', { timeout: 60_000, skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  mock.settings['aiCodeBuddy.screenshots'] = 'never';
+  const { agent } = await makeAgent();
+  const missing = `no such window ${Date.now()}`;
+  script = [
+    { tools: [{ name: 'inspect_app', args: { target: 'window', window: missing, screenshot: true } }] },
+    { tools: [{ name: 'inspect_app', args: { target: 'window', window: missing, actions: ['tap text=Go'] } }] },
+    { text: 'ok' },
+  ];
+  await agent.send('Look at the app');
+  const [found, steps] = chatRequests.at(-1).messages.filter((m: any) => m.role === 'tool').map((m: any) => String(m.content));
+  assert.match(found.split('\n')[0], new RegExp(`^No open window has "${missing}" in its title or as its program name\\. Open windows:$`));
+  assert.match(found, /No screenshot: screenshots are turned off \(the aiCodeBuddy\.screenshots setting\)\.$/);
+  assert.match(steps, /^Error: Steps \(tap, type, \.\.\.\) are only available for Android/);
+  agent.dispose();
+});
+
+function findBrowserForTests(): boolean {
+  const { findBrowser } = require('../agent/browserCheck') as typeof import('../agent/browserCheck');
+  return !!findBrowser('');
+}
 
 /** A web app that prints its address once it serves a page on 127.0.0.1:<port>, then "tick N" every 400 ms. */
 function appScript(): string {

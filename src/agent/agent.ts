@@ -132,7 +132,7 @@ import { parseTextToolCalls } from './textToolCalls';
 import { AGENT_TOOLS, ApprovalRequest, ApprovalResult, executeTool, IGNORED_DIRS, READ_ONLY_TOOLS, summarizeToolArgs, toolsForMode, ToolOutcome } from './tools';
 
 /** Tool outputs that are shortened (with the full text kept retrievable) when long. */
-const OFFLOADABLE = new Set(['run_command', 'search_files', 'list_files', 'fetch_url', 'start_process', 'read_process']);
+const OFFLOADABLE = new Set(['run_command', 'search_files', 'list_files', 'fetch_url', 'start_process', 'read_process', 'check_page', 'inspect_app']);
 
 const NOTES_HEADER =
   '<!-- AI Code Buddy session notes. The agent re-reads this file after every context compaction and at the start of a new task. You can edit it (the agent asks you to approve edits made outside it). -->';
@@ -991,7 +991,12 @@ export class Agent implements vscode.Disposable {
   // Context accounting
 
   private tools(mode: AgentMode): ToolDefinition[] | undefined {
-    return toolsForMode(mode, { compact: this.smallContext(), skills: this.projectContext.skills.length > 0 });
+    return toolsForMode(mode, {
+      compact: this.smallContext(),
+      skills: this.projectContext.skills.length > 0,
+      // check_page and inspect_app take a lot of room: not for windows of 16K tokens or less.
+      uiChecks: (this.contextInfo?.contextWindow ?? Infinity) > 16_384,
+    });
   }
 
   /** Experimental small-context techniques: on for windows of 48K tokens or less (setting: auto/on/off). */
@@ -1790,6 +1795,8 @@ export class Agent implements vscode.Disposable {
       }
       let loopPause: { name: string; times: number } | undefined;
       const loopWarnings: string[] = [];
+      // Screenshots the tools took: they go to the model with the next request (images only fit in user messages).
+      const stepImages: Array<{ name: string; dataUrl: string }> = [];
       for (const call of toolCalls) {
         if (signal.aborted || stop) {
           this.history.push({
@@ -1802,7 +1809,8 @@ export class Agent implements vscode.Disposable {
           continue;
         }
         let toolItemId: string | undefined;
-        const outcome = await this.runToolCall(call, signal, settings, mode, (id) => (toolItemId = id));
+        const outcome = await this.runToolCall(call, signal, settings, mode, (id) => (toolItemId = id), profile);
+        if (outcome.images?.length && !outcome.rejected) stepImages.push(...outcome.images);
         // The same call with the same result as before: tell the model (and the user), and stop a loop.
         const loop = outcome.rejected ? undefined : loops.observe(call.function.name, call.function.arguments ?? '', comparableOutput(outcome.output));
         if (loop) {
@@ -1832,6 +1840,12 @@ export class Agent implements vscode.Disposable {
           });
           if (kind) this.log.appendLine(`[mistakes] ${model}: ${kind}`);
         }
+      }
+      if (stepImages.length) {
+        this.pushUserMessage(
+          `[Automatic: the screenshot${stepImages.length === 1 ? '' : 's'} from the last step, not a message from the user] ${stepImages.map((i) => i.name).join('; ')}`,
+          stepImages.map((i) => ({ name: i.name, dataUrl: i.dataUrl })),
+        );
       }
       // Small models heed a separate message more than a note inside a tool result.
       if (loopWarnings.length && !loopPause) this.pushUserMessage(`[Automatic check, not a message from the user] ${loopWarnings.join(' ')}`);
@@ -2275,6 +2289,7 @@ export class Agent implements vscode.Disposable {
     settings: AgentSettings,
     mode: AgentMode,
     onItem?: (id: string) => void,
+    profile: ProviderProfile = this.currentProfile(),
   ): Promise<ToolResult> {
     const name = call.function.name;
     const raw = (call.function.arguments ?? '').trim();
@@ -2382,6 +2397,9 @@ export class Agent implements vscode.Disposable {
         keepRunning: control?.keep.signal,
         exitGraceMs: this.commandExitGraceMs,
         processes: this.processes,
+        browserPath: settings.browserPath,
+        adbPath: settings.adbPath,
+        screenshots: this.screenshotPolicy(settings, profile),
       });
       // The chat shows everything; the model gets a short excerpt and an id to fetch the rest.
       const forUi = outcome.fullOutput ?? outcome.output;
@@ -2415,7 +2433,11 @@ export class Agent implements vscode.Disposable {
       const suffix = notes.map((n) => `\n\n${n}`).join('');
       outcome.output += suffix;
       this.flushAppends();
-      this.updateItem(item.id, { status: outcome.rejected ? 'rejected' : 'done', output: clipText(forUi + suffix, MAX_UI_OUTPUT) });
+      this.updateItem(item.id, {
+        status: outcome.rejected ? 'rejected' : 'done',
+        output: clipText(forUi + suffix, MAX_UI_OUTPUT),
+        ...(outcome.images?.length ? { images: outcome.images.map((i) => ({ name: i.name, thumb: i.thumb })) } : {}),
+      });
       return outcome;
     } catch (e) {
       const msg = errorMessage(e);
@@ -2424,6 +2446,25 @@ export class Agent implements vscode.Disposable {
     } finally {
       this.commandControls.delete(item.id);
     }
+  }
+
+  /**
+   * Whether screenshots can go to the model: "auto" sends them only to a model known to accept images (LM Studio
+   * says so), "always" to any, "never" to none. `cloud` names a provider outside this computer and network.
+   */
+  private screenshotPolicy(settings: AgentSettings, profile: ProviderProfile): { allowed: boolean; why: string; cloud?: string } {
+    const vision = this.modelInfo(profile)?.vision;
+    const model = profile.model ?? 'the model';
+    return {
+      allowed: settings.screenshots === 'always' || (settings.screenshots === 'auto' && vision === true),
+      why:
+        settings.screenshots === 'never'
+          ? 'screenshots are turned off (the aiCodeBuddy.screenshots setting)'
+          : vision === false
+            ? `${model} does not accept images`
+            : `it is not known whether ${model} accepts images (if it does, the user can set aiCodeBuddy.screenshots to "always")`,
+      cloud: this.isLocalServer(profile) ? undefined : profile.name,
+    };
   }
 
   /** Adds a note under a finished tool card's output (the model gets the same note with the result). */
@@ -2692,7 +2733,7 @@ export class Agent implements vscode.Disposable {
     const auto =
       req.autoApprove ||
       (!req.outsideWorkspace && ((req.kind === 'read' && s.autoApproveReads) || (req.kind === 'write' && s.autoApproveWrites))) ||
-      (req.kind === 'command' && s.autoApproveCommands) ||
+      ((req.kind === 'command' || req.kind === 'app') && s.autoApproveCommands) ||
       (req.kind === 'web' && s.autoApproveWeb);
     // In an untrusted folder (restricted mode) edits, commands and web requests always ask.
     const restricted = !this.trusted() && req.kind !== 'read';
